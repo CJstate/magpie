@@ -247,9 +247,12 @@ func withNoteGemini(body []byte) []byte {
 		if i < 0 {
 			return body
 		}
-		// a tool's output (functionResponse) is told after what it has
+		// a tool's output (functionResponse) is told after what it has,
+		// unless the client gave that turn the model role: a trailing
+		// model turn with text is rejected as unsupported prefill
 		parts := gjson.GetBytes(body, "contents."+strconv.Itoa(i)+".parts")
-		if parts.IsArray() && anyHolds(parts, func(p gjson.Result) bool {
+		role := gjson.GetBytes(body, "contents."+strconv.Itoa(i)+".role").String()
+		if role != "model" && parts.IsArray() && anyHolds(parts, func(p gjson.Result) bool {
 			return p.Get("functionResponse").Exists() || p.Get("function_response").Exists()
 		}) {
 			return appended(body, parts, noteJSON(map[string]any{"text": noteBlock}))

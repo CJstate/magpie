@@ -77,6 +77,8 @@ func TestPlaceholderNotePlaces(t *testing.T) {
 		{"gemini content", provider.Gemini, `{"systemInstruction":{"parts":[{"text":"S"}]},"contents":[{"role":"user","parts":[{"text":"u"}]},{"role":"model","parts":[{"text":"ok"}]},{"role":"user","parts":[{"text":"` + ph + `"}]}]}`, "systemInstruction.parts.1.text", "contents"},
 		{"gemini content no system", provider.Gemini, `{"contents":[{"role":"user","parts":[{"text":"` + ph + `"}]}]}`, "systemInstruction.parts.0.text", "contents"},
 		{"gemini function response", provider.Gemini, `{"systemInstruction":{"parts":[{"text":"S"}]},"contents":[{"role":"user","parts":[{"text":"u"}]},{"role":"model","parts":[{"functionCall":{"name":"f","args":{}}}]},{"role":"user","parts":[{"functionResponse":{"name":"f","response":{"out":"` + ph + `"}}}]}]}`, "contents.2.parts.1.text", "systemInstruction"},
+		{"gemini model function response", provider.Gemini, `{"systemInstruction":{"parts":[{"text":"S"}]},"contents":[{"role":"user","parts":[{"text":"u"}]},{"role":"model","parts":[{"functionCall":{"name":"f","args":{}}}]},{"role":"model","parts":[{"functionResponse":{"name":"f","response":{"out":"` + ph + `"}}}]}]}`, "systemInstruction.parts.1.text", "contents"},
+		{"gemini model function response no system", provider.Gemini, `{"contents":[{"role":"model","parts":[{"functionResponse":{"name":"f","response":{"out":"` + ph + `"}}}]}]}`, "systemInstruction.parts.0.text", "contents"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
