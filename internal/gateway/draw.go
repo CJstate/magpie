@@ -13,8 +13,10 @@ import (
 	"math"
 	"mime"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/textproto"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -985,6 +987,7 @@ func (s *Server) imagesWithDefaultFormat(edit bool, format string) http.HandlerF
 			return
 		}
 		s.record(call)
+		noteDrawnImageProvider(r.Context(), p)
 		// asked for the image itself, one the vendor keeps at a URL is
 		// fetched through the vendor's proxy (#1576: the 4K image a relay
 		// drew in 40 s was lost to generate_image's own download), from
@@ -995,7 +998,7 @@ func (s *Server) imagesWithDefaultFormat(edit bool, format string) http.HandlerF
 		data := make([]map[string]any, 0, len(out.Images))
 		for _, im := range out.Images {
 			if im.URL != "" && inline(d.Want) {
-				if b, mt, err := FetchImage(p.Via(provider.WithModel(r.Context(), p.ID, model)), vendorClient(p), im.URL); err == nil {
+				if b, mt, err := fetchVendorImage(provider.WithModel(r.Context(), p.ID, model), p, im.URL); err == nil {
 					im = picture{Mime: mt, Data: b}
 				} else if s.debug {
 					log.Printf("images: %s's image at %s is answered by its URL: %v", p.ID, im.URL, err)
@@ -2250,8 +2253,17 @@ var errImageStalled = errors.New("the download stalled")
 // comes for ImageStall or it has taken imageLongest, and says which, and
 // how much had come.
 func FetchImage(ctx context.Context, c *http.Client, url string) ([]byte, string, error) {
+	b, mt, _, err := fetchImageWithBearer(ctx, c, url, "")
+	return b, mt, err
+}
+
+// fetchImageWithBearer is FetchImage with an optional Bearer token on its
+// first request, and the HTTP status of a refusal. A caller that sends a
+// vendor's key uses a client that drops the header on a cross-origin
+// redirect (fetchVendorImage).
+func fetchImageWithBearer(ctx context.Context, c *http.Client, url, bearer string) ([]byte, string, int, error) {
 	if !strings.HasPrefix(url, "http://") && !strings.HasPrefix(url, "https://") {
-		return nil, "", fmt.Errorf("%q isn't an http(s) URL", url)
+		return nil, "", 0, fmt.Errorf("%q isn't an http(s) URL", url)
 	}
 	longest := imageLongest()
 	ctx, cancel := context.WithTimeout(ctx, longest)
@@ -2275,15 +2287,18 @@ func FetchImage(ctx context.Context, c *http.Client, url string) ([]byte, string
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return nil, "", err
+		return nil, "", 0, err
+	}
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
 	}
 	res, err := c.Do(req)
 	if err != nil {
-		return nil, "", why(err)
+		return nil, "", 0, why(err)
 	}
 	defer res.Body.Close()
 	if res.StatusCode >= 300 {
-		return nil, "", errors.New(res.Status)
+		return nil, "", res.StatusCode, errors.New(res.Status)
 	}
 	var buf bytes.Buffer
 	chunk := make([]byte, 256<<10)
@@ -2292,13 +2307,13 @@ func FetchImage(ctx context.Context, c *http.Client, url string) ([]byte, string
 		n, err := res.Body.Read(chunk)
 		buf.Write(chunk[:n])
 		if got = buf.Len(); got > maxImageBytes {
-			return nil, "", fmt.Errorf("it is over %s", mb(maxImageBytes))
+			return nil, "", res.StatusCode, fmt.Errorf("it is over %s", mb(maxImageBytes))
 		}
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
-			return nil, "", why(err)
+			return nil, "", res.StatusCode, why(err)
 		}
 	}
 	b := buf.Bytes()
@@ -2306,7 +2321,87 @@ func FetchImage(ctx context.Context, c *http.Client, url string) ([]byte, string
 	if sniffed := http.DetectContentType(b); strings.HasPrefix(sniffed, "image/") || !strings.HasPrefix(mt, "image/") {
 		mt = sniffed
 	}
-	return b, mt, nil
+	return b, mt, res.StatusCode, nil
+}
+
+// imageURLOrigin is u's scheme, host and port in canonical form ("" when
+// u isn't an http(s) URL with a host).
+func imageURLOrigin(u string) string {
+	parsed, err := url.Parse(strings.TrimSpace(u))
+	if err != nil || parsed.Host == "" || parsed.Hostname() == "" {
+		return ""
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return ""
+	}
+	port := parsed.Port()
+	if port == "" {
+		port = map[string]string{"http": "80", "https": "443"}[scheme]
+	}
+	return scheme + "://" + net.JoinHostPort(strings.ToLower(parsed.Hostname()), port)
+}
+
+// providerHasImageOrigin says origin is one of p's API endpoints' origins:
+// only there may magpie send p's key to download an image p named.
+func providerHasImageOrigin(p provider.Provider, origin string) bool {
+	if origin == "" {
+		return false
+	}
+	for _, endpoint := range []string{p.Chat, p.Responses, p.Anthropic, p.Gemini, p.MediaURL} {
+		if imageURLOrigin(endpoint) == origin {
+			return true
+		}
+	}
+	return false
+}
+
+// fetchVendorImage downloads an image a vendor named. A URL at one of the
+// vendor's own API origins goes through the vendor's client and proxy; a
+// 401 or 403 is retried with the vendor's API key as a Bearer token (some
+// relays serve generated images from an authenticated same-origin path).
+// The key never goes to another origin, nor follows a redirect off the
+// vendor's origin. Every other URL goes through PublicClient.
+func fetchVendorImage(ctx context.Context, p provider.Provider, rawURL string) ([]byte, string, error) {
+	origin := imageURLOrigin(rawURL)
+	if !providerHasImageOrigin(p, origin) {
+		return FetchImage(ctx, PublicClient(), rawURL)
+	}
+	c := *vendorClient(p)
+	prev := c.CheckRedirect
+	c.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if imageURLOrigin(req.URL.String()) != origin {
+			req.Header.Del("Authorization")
+		}
+		if prev != nil {
+			return prev(req, via)
+		}
+		if len(via) >= imageRedirects {
+			return fmt.Errorf("it redirects more than %d times", imageRedirects)
+		}
+		return nil
+	}
+	pctx := p.Via(ctx)
+	b, mt, status, err := fetchImageWithBearer(pctx, &c, rawURL, "")
+	if err != nil && p.Key != "" && (status == http.StatusUnauthorized || status == http.StatusForbidden) {
+		b, mt, _, err = fetchImageWithBearer(pctx, &c, rawURL, p.Key)
+	}
+	return b, mt, err
+}
+
+// drawnImageProviderKey lets the in-process images handler tell an MCP
+// drawing which provider (and key) actually drew, so a same-origin image
+// URL it answers with can be downloaded with that provider's credentials.
+type drawnImageProviderKey struct{}
+
+func withDrawnImageProvider(ctx context.Context, dst *provider.Provider) context.Context {
+	return context.WithValue(ctx, drawnImageProviderKey{}, dst)
+}
+
+func noteDrawnImageProvider(ctx context.Context, p provider.Provider) {
+	if dst, ok := ctx.Value(drawnImageProviderKey{}).(*provider.Provider); ok {
+		*dst = p
+	}
 }
 
 // mb is n bytes as people read it.

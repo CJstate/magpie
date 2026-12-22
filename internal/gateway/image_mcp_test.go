@@ -1,18 +1,22 @@
 package gateway
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/yetone/magpie/internal/access"
 	"github.com/yetone/magpie/internal/budget"
+	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/settings"
 )
@@ -552,5 +556,111 @@ func TestImageMCPSVGRunsNothing(t *testing.T) {
 	}
 	if w := imageGet(h, "127.0.0.1:5000", "http://127.0.0.1:3425"+ImageMCPFiles+"a.png"); w.Code != 200 || w.Header().Get("Content-Security-Policy") != "" {
 		t.Fatalf("png: %d %v", w.Code, w.Header())
+	}
+}
+
+// #11040: a relay answers its image with a same-origin URL that requires
+// the relay's API key. The MCP drawing downloads it with that key (after
+// the unauthenticated try is refused), instead of losing the paid image.
+func TestImageMCPDownloadsSameOriginImageWithProviderKey(t *testing.T) {
+	fresh(t)
+	t.Setenv("MAGPIE_PUBLIC_URL", "")
+	var mu sync.Mutex
+	var auths []string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/images/generations":
+			if r.Header.Get("Authorization") != "Bearer key" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			io.WriteString(w, `{"created":1,"data":[{"url":"http://`+r.Host+`/v1/images/content/one.png"}]}`)
+		case "/v1/images/content/one.png":
+			auth := r.Header.Get("Authorization")
+			mu.Lock()
+			auths = append(auths, auth)
+			mu.Unlock()
+			if auth != "Bearer key" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "image/png")
+			w.Write(pngBytes)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(up.Close)
+	if err := provider.Save(provider.Provider{ID: "art", Name: "Art", Chat: up.URL + "/v1", Key: "key", Models: []string{"text", "gpt-image-1"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := catalog.SaveLive("art", up.URL+"/v1", []catalog.Model{{ID: "text"}}); err != nil {
+		t.Fatal(err)
+	}
+	s := New()
+	t.Cleanup(s.imageStore.running.Wait)
+	h := lanGuard(s.Handler())
+	m := readImageReply(t, imagePost(h, "127.0.0.1:5000", imageToolCall(GenerateImageTool, map[string]any{"prompt": "a magpie", "size": "1024x1024"})))
+	if m.Result.IsError || len(m.Result.Content) != 2 {
+		t.Fatalf("drawn: %+v", m)
+	}
+	if got := m.Result.Content[1].Data; got != base64.StdEncoding.EncodeToString(pngBytes) {
+		t.Fatalf("image content %q", got)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(auths) < 2 || auths[0] != "" || auths[len(auths)-1] != "Bearer key" {
+		t.Fatalf("image content requests carried %v, want an unauthenticated try then the provider key", auths)
+	}
+}
+
+// fetchVendorImage sends the provider key only to an origin the provider
+// itself serves; another host is left to the public client with no key.
+func TestFetchVendorImageKeepsKeyOffOtherOrigins(t *testing.T) {
+	var mu sync.Mutex
+	var auths []string
+	own := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		mu.Lock()
+		auths = append(auths, auth)
+		mu.Unlock()
+		if auth != "Bearer secret" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Content-Type", "image/png")
+		w.Write(pngBytes)
+	}))
+	t.Cleanup(own.Close)
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		auths = append(auths, "OTHER:"+r.Header.Get("Authorization"))
+		mu.Unlock()
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	t.Cleanup(other.Close)
+	p := provider.Provider{ID: "relay", Chat: own.URL + "/v1", Key: "secret"}
+	b, mt, err := fetchVendorImage(context.Background(), p, own.URL+"/v1/images/content/x")
+	if err != nil || string(b) != string(pngBytes) || mt != "image/png" {
+		t.Fatalf("same-origin download: %q %q %v", b, mt, err)
+	}
+	if len(auths) != 2 || auths[0] != "" || auths[1] != "Bearer secret" {
+		t.Fatalf("same-origin auths %v", auths)
+	}
+	mu.Lock()
+	auths = nil
+	mu.Unlock()
+	if _, _, err := fetchVendorImage(context.Background(), p, other.URL+"/v1/images/content/x"); err == nil {
+		t.Fatal("other-origin download without a key succeeded")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for _, a := range auths {
+		if strings.Contains(a, "secret") {
+			t.Fatalf("provider key leaked to another origin: %v", auths)
+		}
+	}
+	if imageURLOrigin("HTTPS://API.Example.COM:443/v1") != "https://api.example.com:443" || providerHasImageOrigin(p, "https://api.example.com:443") {
+		t.Fatal("origin normalization or provider endpoint match is wrong")
 	}
 }

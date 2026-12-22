@@ -369,16 +369,18 @@ func (s *Server) imageDraw(r *http.Request, raw json.RawMessage, base string) (*
 		defer release()
 		ctx, cancel := context.WithTimeout(in.Context(), imageMCPJobMost)
 		defer cancel()
+		var drawn provider.Provider
+		ctx = withDrawnImageProvider(ctx, &drawn)
 		rec := &replyRecorder{header: http.Header{}}
 		s.images(edit)(rec, in.WithContext(ctx))
-		return s.imageMCPDrawn(rec, who.KeyID, base, AskedTier(tier, a.Size))
+		return s.imageMCPDrawn(rec, who.KeyID, base, AskedTier(tier, a.Size), drawn)
 	})
 	return j, nil
 }
 
 // imageMCPDrawn is the tool result of the images API's answer: each image
 // in it and at its URL.
-func (s *Server) imageMCPDrawn(rec *replyRecorder, key, base, tier string) map[string]any {
+func (s *Server) imageMCPDrawn(rec *replyRecorder, key, base, tier string, drawn provider.Provider) map[string]any {
 	var out struct {
 		Model string `json:"model"`
 		Data  []struct {
@@ -415,7 +417,7 @@ func (s *Server) imageMCPDrawn(rec *replyRecorder, key, base, tier string) map[s
 			out.Data[i].B64 = "" // each image's base64 goes as it is decoded
 		case d.URL != "":
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-			img, mt, err = FetchImage(ctx, PublicClient(), d.URL)
+			img, mt, err = fetchVendorImage(ctx, drawn, d.URL)
 			cancel()
 			if err != nil {
 				lost = append(lost, fmt.Sprintf("image %d was drawn but couldn't be downloaded (%v); the vendor keeps it at %s for a while: download it from there", i+1, err, d.URL))
