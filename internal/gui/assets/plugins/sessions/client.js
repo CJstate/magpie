@@ -17,6 +17,7 @@ magpie.plugin("sessions", (ctx) => {
   let page = null;
 
   let data = null;        // /api/sessions/manage
+  let listOrder = new Map(); // session id -> position in shown(), before cwd grouping
   let failed = "";
   let agent = "";
   try { agent = localStorage.getItem("magpie.sessionsAgent") || ""; } catch {}
@@ -1157,6 +1158,7 @@ magpie.plugin("sessions", (ctx) => {
     const bar = page.querySelector(".sm-bar");
     if (bar) bar.replaceWith(selectBar());
     const list = shown();
+    listOrder = new Map(list.map((s, i) => [s.id, i]));
     // the project of the latest session is open the first time an agent is
     // shown
     if (openedFor !== data.agent) {
@@ -1286,7 +1288,7 @@ magpie.plugin("sessions", (ctx) => {
       n.cwd ??= cwd;
       n.items.push(...items);
     });
-    const rank = new Map(entries.flatMap(([, items]) => items).map((s, i) => [s, i]));
+    const rank = listOrder;
     const byOrder = (a, b) => a.order - b.order;
     const row = (n, kids) => {
       if (n.mixed) n.items.sort((a, b) => rank.get(a) - rank.get(b));
