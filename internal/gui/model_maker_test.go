@@ -23,6 +23,7 @@ func TestProviderModelsSayTheirMaker(t *testing.T) {
 		{ID: "gpt-6.1"},
 		{ID: "claude-opus-5-5"},
 		{ID: "us.anthropic.claude-sonnet-4-5-20250929-v1:0", Name: "Claude Sonnet 4.5"},
+		{ID: "global.anthropic.claude-fable-5-2"},
 		{ID: "deepseek/deepseek-v4.1"},
 		{ID: "Qwen3.8-Max"},
 		{ID: "glm-plan", Name: "GLM-5.3"},
@@ -32,7 +33,8 @@ func TestProviderModelsSayTheirMaker(t *testing.T) {
 	}
 	want := map[string]string{
 		"gpt-6.1": "openai", "claude-opus-5-5": "claude-color", "us.anthropic.claude-sonnet-4-5-20250929-v1:0": "claude-color",
-		"deepseek/deepseek-v4.1": "deepseek-color", "Qwen3.8-Max": "qwen-color", "glm-plan": "zhipu-color", "llama-4-maverick": "",
+		"global.anthropic.claude-fable-5-2": "claude-color",
+		"deepseek/deepseek-v4.1":            "deepseek-color", "Qwen3.8-Max": "qwen-color", "glm-plan": "zhipu-color", "llama-4-maverick": "",
 	}
 	got := map[string]string{}
 	for _, m := range providerInfo(p, nil).Models {

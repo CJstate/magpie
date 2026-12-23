@@ -59,6 +59,16 @@ func modelIcon(catalogID, modelID string) string {
 			return f.icon
 		}
 	}
+	// Bedrock model ids carry region and vendor segments before the family
+	// name (for example global.anthropic.claude-... or us.anthropic.claude-...).
+	if i := strings.LastIndexByte(id, '.'); i >= 0 {
+		rest := id[i+1:]
+		for _, f := range byFamily {
+			if strings.HasPrefix(rest, f.prefix) {
+				return f.icon
+			}
+		}
+	}
 	return ""
 }
 
